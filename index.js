@@ -27,9 +27,7 @@ app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '1mb' }));
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = process.env.DATA_DIR || (process.env.RAILWAY_VOLUME_MOUNT_PATH
-  ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, 'rb-wa-data')
-  : path.join(process.cwd(), 'runtime-data'));
+const DATA_DIR = path.resolve(process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(process.cwd(), 'runtime-data'));
 await fs.mkdir(DATA_DIR,{recursive:true,mode:0o700});
 const persistentEnv=path.join(DATA_DIR,'.env');
 try{await fs.access(persistentEnv);}catch{await fs.writeFile(persistentEnv,'DASHBOARD_PIN=784180\\nSESSION_SECRET='+crypto.randomBytes(48).toString('hex')+'\\nSESSION_TTL_HOURS=12\\nMAX_UPLOAD_MB=16\\nWHATSAPP_AUTO_CONNECT=true\\n',{mode:0o600,flag:'wx'}).catch(()=>{});}
