@@ -23,6 +23,8 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 
 const app = express();
+// Railway terminates HTTPS at its proxy; trust the forwarded protocol so secure session cookies are issued.
+app.set('trust proxy', 1);
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '1mb' }));
 
@@ -72,7 +74,7 @@ app.use(session({store:new SQLiteStore({db:'sessions.sqlite',dir:DATA_DIR}),name
 const loginLimiter=rateLimit({windowMs:900000,limit:8,standardHeaders:'draft-7',legacyHeaders:false});
 app.get('/api/health',(q,s)=>s.json({ok:true,status:'healthy',uptime_seconds:Math.floor(process.uptime())}));
 app.get('/api/session',(q,s)=>s.json({ok:true,authenticated:!!q.session?.authenticated}));
-app.post('/api/login',loginLimiter,(q,s)=>{const a=Buffer.from(String(q.body?.pin||'')),b=Buffer.from(DASHBOARD_PIN);if(a.length!==b.length||!crypto.timingSafeEqual(a,b))return s.status(401).json({ok:false,error:'Incorrect PIN.'});q.session.regenerate(e=>{if(e)return s.status(500).json({ok:false,error:'Session error.'});q.session.authenticated=true;dbLog('info','login_success');s.json({ok:true});});});
+app.post('/api/login',loginLimiter,(q,s)=>{const a=Buffer.from(String(q.body?.pin||'')),b=Buffer.from(DASHBOARD_PIN);if(a.length!==b.length||!crypto.timingSafeEqual(a,b))return s.status(401).json({ok:false,error:'Incorrect PIN.'});q.session.regenerate(e=>{if(e)return s.status(500).json({ok:false,error:'Session error.'});q.session.authenticated=true;q.session.save(err=>{if(err)return s.status(500).json({ok:false,error:'Session save failed.'});dbLog('info','login_success');s.json({ok:true});});});});
 app.post('/api/auth/logout',(q,s)=>q.session.destroy(()=>{s.clearCookie('rbwm.sid');s.json({ok:true});}));
 app.use((q,s,n)=>{const t=Date.now();s.on('finish',()=>{if(q.path.startsWith('/api/'))db.prepare('INSERT INTO usage(method,path,status,ms,created_at) VALUES(?,?,?,?,?)').run(q.method,q.path,s.statusCode,Date.now()-t,new Date().toISOString());});n();});
 app.use('/api', auth);
