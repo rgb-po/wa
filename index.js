@@ -25,6 +25,20 @@ import makeWASocket, {
 const app = express();
 // Railway terminates HTTPS at its proxy; trust the forwarded protocol so secure session cookies are issued.
 app.set('trust proxy', 1);
+// Allow browser requests only from the configured customer-hosted frontend.
+// For PHP server-to-server cURL requests, CORS is not required.
+const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN || '';
+app.use((req,res,next)=>{
+  const origin=req.get('origin');
+  if(origin && FRONTEND_ORIGIN && origin===FRONTEND_ORIGIN){
+    res.setHeader('Access-Control-Allow-Origin',FRONTEND_ORIGIN);
+    res.setHeader('Vary','Origin');
+    res.setHeader('Access-Control-Allow-Methods','GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers','Content-Type,Authorization,X-API-Key');
+  }
+  if(req.method==='OPTIONS') return res.sendStatus(origin && FRONTEND_ORIGIN && origin!==FRONTEND_ORIGIN ? 403 : 204);
+  next();
+});
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '1mb' }));
 
@@ -57,7 +71,8 @@ let manualDisconnect = false;
 function auth(req,res,next){
   if(req.session?.authenticated)return next();
   const supplied=req.get('x-api-key')||req.get('authorization')?.replace(/^Bearer\s+/i,'');
-  if(API_KEY&&supplied===API_KEY)return next();
+  if(!API_KEY)return res.status(503).json({ok:false,error:'API_KEY is not configured on the server.'});
+  if(supplied===API_KEY)return next();
   return res.status(401).json({ok:false,error:'Authentication required.'});
 }
 const SQLiteStore=connectSqlite3(session);
@@ -165,8 +180,7 @@ async function startWhatsApp() {
   }
 }
 
-app.get('/',(q,s)=>s.sendFile(path.join(process.cwd(),'public','index.html')));
-app.use(express.static(path.join(process.cwd(),'public')));
+app.get('/',(q,s)=>s.json({ok:true,service:'RB WhatsApp API',mode:'api-only',docs:'/docs',health:'/api/health'}));
 app.get('/_api-info',(req,res)=>res.json({
   name: 'RB WhatsApp API',
   version: '1.0.0',
