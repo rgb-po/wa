@@ -52,6 +52,7 @@ let pairingCode = null;
 let lastError = null;
 let startedAt = Date.now();
 let reconnecting = false;
+let manualDisconnect = false;
 
 function auth(req,res,next){
   if(req.session?.authenticated)return next();
@@ -107,6 +108,7 @@ function mediaPayload(file, caption = '') {
 async function startWhatsApp() {
   if (reconnecting) return;
   reconnecting = true;
+  manualDisconnect = false;
   try {
     await fs.mkdir(AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -148,7 +150,7 @@ async function startWhatsApp() {
         connectionState = 'disconnected';
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         lastError = lastDisconnect?.error?.message || 'Connection closed';
-        if (statusCode !== DisconnectReason.loggedOut) {
+        if (!manualDisconnect && statusCode !== DisconnectReason.loggedOut) {
           setTimeout(() => startWhatsApp(), 4000);
         } else {
           console.error('WhatsApp logged out. Call /api/reset and reconnect.');
@@ -287,6 +289,7 @@ app.post('/api/send-csv', upload.fields([{ name: 'csv', maxCount: 1 }, { name: '
 });
 app.post('/api/disconnect', async (req, res) => {
   try {
+    manualDisconnect = true;
     if (sock) {
       sock.end(undefined);
       sock = null;
