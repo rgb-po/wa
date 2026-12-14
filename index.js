@@ -192,7 +192,7 @@ async function startWhatsApp() {
     sock = makeWASocket({
       auth: state,
       version,
-      browser: Browsers.ubuntu('RB WhatsApp API'),
+      browser: Browsers.macOS('Chrome'),
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
@@ -275,38 +275,55 @@ app.post('/api/pair', async (req, res) => {
     res.status(error.status || 400).json({ ok: false, error: error.message });
   }
 });
+function requestPhone(body={}) {
+  return body.phone ?? body.number ?? body.to ?? body.recipient ?? body.mobile ?? body.whatsapp ?? '';
+}
+function requestText(body={}) {
+  return body.message ?? body.text ?? body.body ?? body.caption ?? '';
+}
+function uploadedMedia(req) {
+  if (req.file) return req.file;
+  if (Array.isArray(req.files)) return req.files.find(f => ['media','file','attachment','upload'].includes(f.fieldname)) || req.files[0] || null;
+  if (req.files && typeof req.files === 'object') {
+    for (const key of ['media','file','attachment','upload']) if (req.files[key]?.[0]) return req.files[key][0];
+    return Object.values(req.files).flat()[0] || null;
+  }
+  return null;
+}
+function sendError(res, error, fallback=400) {
+  const status = Number(error?.status) || fallback;
+  log('error','send_request_failed',{status,message:error?.message||'Unknown error'});
+  return res.status(status).json({ok:false,error:error?.message||'Send request failed.',code:error?.code||'SEND_FAILED'});
+}
 app.post('/api/send-message', async (req, res) => {
   try {
     if (!requireConnected(res)) return;
-    const { phone, message } = req.body || {};
-    if (!message || String(message).length > 4000) return res.status(400).json({ ok: false, error: 'message is required (maximum 4000 characters).' });
-    const to=jidFor(phone); const result = await sock.sendMessage(to, { text: String(message) });
-    db.prepare('INSERT OR REPLACE INTO messages(id,jid,from_me,text,type,ts,status) VALUES(?,?,1,?,?,?,?)').run(result.key.id,to,String(message),'conversation',Math.floor(Date.now()/1000),'sent');
+    const message = String(requestText(req.body)).trim();
+    if (!message || message.length > 4000) return res.status(400).json({ ok: false, error: 'message is required (maximum 4000 characters).', code:'INVALID_MESSAGE' });
+    const to=jidFor(requestPhone(req.body));
+    const result = await sock.sendMessage(to, { text: message });
+    db.prepare('INSERT OR REPLACE INTO messages(id,jid,from_me,text,type,ts,status) VALUES(?,?,1,?,?,?,?)').run(result.key.id,to,message,'conversation',Math.floor(Date.now()/1000),'sent');
     res.json({ ok: true, message_id: result?.key?.id || null });
   } catch (error) {
-    res.status(400).json({ ok: false, error: error.message });
+    sendError(res,error);
   }
 });
-app.post('/api/send-media', upload.single('media'), async (req, res) => {
+async function handleMediaSend(req,res,captionValue='') {
   try {
     if (!requireConnected(res)) return;
-    if (!req.file) return res.status(400).json({ ok: false, error: 'Attach one file using multipart field "media".' });
-    const result = await sock.sendMessage(jidFor(req.body.phone), mediaPayload(req.file, String(req.body.caption || '').slice(0, 1000)));
-    res.json({ ok: true, message_id: result?.key?.id || null });
-  } catch (error) {
-    res.status(400).json({ ok: false, error: error.message });
+    const file=uploadedMedia(req);
+    if (!file) return res.status(400).json({ok:false,error:'Attach a media file. Accepted multipart field names: media, file, attachment, upload.',code:'MEDIA_REQUIRED'});
+    const caption=String(captionValue || req.body?.caption || req.body?.message || req.body?.text || '').slice(0,1000);
+    const result=await sock.sendMessage(jidFor(requestPhone(req.body)),mediaPayload(file,caption));
+    res.json({ok:true,message_id:result?.key?.id||null});
+  } catch(error) {
+    sendError(res,error);
   }
-});
-app.post('/api/send-media-message', upload.single('media'), async (req, res) => {
-  try {
-    if (!requireConnected(res)) return;
-    if (!req.file) return res.status(400).json({ ok: false, error: 'Attach one file using multipart field "media".' });
-    const result = await sock.sendMessage(jidFor(req.body.phone), mediaPayload(req.file, String(req.body.message || '').slice(0, 1000)));
-    res.json({ ok: true, message_id: result?.key?.id || null });
-  } catch (error) {
-    res.status(400).json({ ok: false, error: error.message });
-  }
-});
+}
+const flexibleUpload=upload.any();
+app.post('/api/send-media', flexibleUpload, (req,res)=>handleMediaSend(req,res));
+app.post('/api/send-media-message', flexibleUpload, (req,res)=>handleMediaSend(req,res,requestText(req.body)));
+
 app.post('/api/send-csv', upload.fields([{ name: 'csv', maxCount: 1 }, { name: 'media', maxCount: 1 }]), async (req, res) => {
   try {
     if (!requireConnected(res)) return;
@@ -393,8 +410,8 @@ app.get('/api/version',(q,s)=>s.json({ok:true,version:'2.0.0',node:process.versi
 app.get('/api/uptime',(q,s)=>s.json({ok:true,seconds:Math.floor(process.uptime())}));
 app.get('/api/system',async(q,s)=>{const st=await fs.stat(path.join(DATA_DIR,'manager.sqlite')).catch(()=>({size:0}));s.json({ok:true,uptime:process.uptime(),memory:process.memoryUsage(),load:os.loadavg(),platform:process.platform,node:process.version,database_bytes:st.size});});
 app.post('/api/send-location',async(q,s)=>{try{if(!requireConnected(s))return;const latitude=Number(q.body.latitude),longitude=Number(q.body.longitude);if(!Number.isFinite(latitude)||!Number.isFinite(longitude)||Math.abs(latitude)>90||Math.abs(longitude)>180)return s.status(400).json({ok:false,error:'Valid coordinates required.'});const m=await sock.sendMessage(jidFor(q.body.phone),{location:{degreesLatitude:latitude,degreesLongitude:longitude}});s.json({ok:true,message_id:m.key.id})}catch(e){s.status(400).json({ok:false,error:e.message})}});
-async function sendUploaded(q,s,kind){try{if(!requireConnected(s))return;if(!q.file)return s.status(400).json({ok:false,error:'Media file required.'});const f=q.file,to=jidFor(q.body.phone),caption=String(q.body.caption||''),mt=f.mimetype;let payload=kind==='image'?{image:f.buffer,caption}:kind==='video'?{video:f.buffer,caption}:kind==='audio'?{audio:f.buffer,mimetype:mt}:{document:f.buffer,mimetype:mt,fileName:f.originalname,caption};const m=await sock.sendMessage(to,payload);s.json({ok:true,message_id:m.key.id})}catch(e){s.status(400).json({ok:false,error:e.message})}}
-for(const kind of ['image','video','document','audio'])app.post('/api/send-'+kind,upload.single('media'),(q,s)=>sendUploaded(q,s,kind));
+async function sendUploaded(q,s,kind){try{if(!requireConnected(s))return;const f=uploadedMedia(q);if(!f)return s.status(400).json({ok:false,error:'Media file required. Accepted fields: media, file, attachment, upload.',code:'MEDIA_REQUIRED'});const to=jidFor(requestPhone(q.body)),caption=String(q.body.caption||q.body.message||q.body.text||'').slice(0,1000),mt=f.mimetype||mime.lookup(f.originalname)||'application/octet-stream';let payload=kind==='image'?{image:f.buffer,caption}:kind==='video'?{video:f.buffer,caption}:kind==='audio'?{audio:f.buffer,mimetype:mt}:{document:f.buffer,mimetype:mt,fileName:f.originalname,caption};const m=await sock.sendMessage(to,payload);s.json({ok:true,message_id:m.key.id})}catch(e){sendError(s,e)}}
+for(const kind of ['image','video','document','audio'])app.post('/api/send-'+kind,flexibleUpload,(q,s)=>sendUploaded(q,s,kind));
 app.post('/api/webhook/test',async(q,s)=>{try{const u=new URL(String(q.body.url||''));if(!['https:','http:'].includes(u.protocol)||['localhost','127.0.0.1','::1'].includes(u.hostname))return s.status(400).json({ok:false,error:'Public HTTP(S) URL required.'});const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({event:'rb.webhook.test',at:new Date().toISOString()}),signal:AbortSignal.timeout(8000)});s.json({ok:true,delivered:r.ok,status:r.status})}catch(e){s.status(400).json({ok:false,error:e.message})}});
 
 
