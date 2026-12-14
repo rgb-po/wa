@@ -122,6 +122,9 @@ async function startWhatsApp() {
     });
 
     sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('contacts.upsert', contacts => { for (const c of contacts || []) { if (c.id && !c.id.endsWith('@g.us')) db.prepare('INSERT INTO contacts(jid,phone,name,updated_at) VALUES(?,?,?,?) ON CONFLICT(jid) DO UPDATE SET name=COALESCE(excluded.name,contacts.name),updated_at=excluded.updated_at').run(c.id,c.id.split('@')[0],c.name||c.notify||null,new Date().toISOString()); } });
+    sock.ev.on('contacts.update', contacts => { for (const c of contacts || []) { if (c.id && !c.id.endsWith('@g.us')) db.prepare('INSERT INTO contacts(jid,phone,name,updated_at) VALUES(?,?,?,?) ON CONFLICT(jid) DO UPDATE SET name=COALESCE(excluded.name,contacts.name),updated_at=excluded.updated_at').run(c.id,c.id.split('@')[0],c.name||c.notify||null,new Date().toISOString()); } });
+    sock.ev.on('messages.upsert', ({ messages }) => { for (const m of messages || []) { const jid=m.key?.remoteJid,id=m.key?.id;if(!jid||!id)continue;const body=m.message||{},txt=body.conversation||body.extendedTextMessage?.text||body.imageMessage?.caption||body.videoMessage?.caption||body.documentMessage?.caption||'';db.prepare('INSERT OR IGNORE INTO messages(id,jid,from_me,text,type,ts,status) VALUES(?,?,?,?,?,?,?)').run(id,jid,m.key.fromMe?1:0,txt,Object.keys(body)[0]||'unknown',Number(m.messageTimestamp||Date.now()/1000),m.key.fromMe?'sent':'received');if(!jid.endsWith('@g.us'))db.prepare('INSERT INTO contacts(jid,phone,updated_at) VALUES(?,?,?) ON CONFLICT(jid) DO UPDATE SET updated_at=excluded.updated_at').run(jid,jid.split('@')[0],new Date().toISOString()); } });
     sock.ev.on('connection.update', async update => {
       const { connection, lastDisconnect, qr } = update;
       if (qr) {
@@ -208,7 +211,8 @@ app.post('/api/send-message', async (req, res) => {
     if (!requireConnected(res)) return;
     const { phone, message } = req.body || {};
     if (!message || String(message).length > 4000) return res.status(400).json({ ok: false, error: 'message is required (maximum 4000 characters).' });
-    const result = await sock.sendMessage(jidFor(phone), { text: String(message) });
+    const to=jidFor(phone); const result = await sock.sendMessage(to, { text: String(message) });
+    db.prepare('INSERT OR REPLACE INTO messages(id,jid,from_me,text,type,ts,status) VALUES(?,?,1,?,?,?,?)').run(result.key.id,to,String(message),'conversation',Math.floor(Date.now()/1000),'sent');
     res.json({ ok: true, message_id: result?.key?.id || null });
   } catch (error) {
     res.status(400).json({ ok: false, error: error.message });
