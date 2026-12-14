@@ -1,4 +1,13 @@
 import express from 'express';
+import session from 'express-session';
+import connectSqlite3 from 'connect-sqlite3';
+import Database from 'better-sqlite3';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
+import crypto from 'node:crypto';
+import os from 'node:os';
+import dotenv from 'dotenv';
+dotenv.config();
 import multer from 'multer';
 import mime from 'mime-types';
 import QRCode from 'qrcode';
@@ -14,6 +23,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 
 const app = express();
+app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '1mb' }));
 
 const PORT = Number(process.env.PORT || 3000);
@@ -39,12 +49,28 @@ let lastError = null;
 let startedAt = Date.now();
 let reconnecting = false;
 
-function auth(req, res, next) {
-  if (!API_KEY) return res.status(503).json({ ok: false, error: 'Set API_KEY in Railway Variables first.' });
-  const supplied = req.get('x-api-key') || req.get('authorization')?.replace(/^Bearer\s+/i, '');
-  if (supplied !== API_KEY) return res.status(401).json({ ok: false, error: 'Unauthorized' });
-  next();
+function auth(req,res,next){
+  if(req.session?.authenticated)return next();
+  const supplied=req.get('x-api-key')||req.get('authorization')?.replace(/^Bearer\s+/i,'');
+  if(API_KEY&&supplied===API_KEY)return next();
+  return res.status(401).json({ok:false,error:'Authentication required.'});
 }
+const SQLiteStore=connectSqlite3(session);
+const SESSION_TTL=Math.max(1,Number(process.env.SESSION_TTL_HOURS||12));
+const DASHBOARD_PIN=process.env.DASHBOARD_PIN||'784180';
+let SESSION_SECRET=process.env.SESSION_SECRET;
+if(!SESSION_SECRET){const p=path.join(DATA_DIR,'.session-secret');try{SESSION_SECRET=await fs.readFile(p,'utf8')}catch{SESSION_SECRET=crypto.randomBytes(48).toString('hex');await fs.writeFile(p,SESSION_SECRET,{mode:0o600})}}
+await fs.mkdir(DATA_DIR,{recursive:true,mode:0o700});
+const db=new Database(path.join(DATA_DIR,'manager.sqlite'));db.pragma('journal_mode=WAL');
+db.exec('CREATE TABLE IF NOT EXISTS contacts(jid TEXT PRIMARY KEY,phone TEXT,name TEXT,updated_at TEXT);CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,jid TEXT,from_me INTEGER,text TEXT,type TEXT,ts INTEGER,status TEXT);CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT,level TEXT,event TEXT,details TEXT,created_at TEXT);CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY AUTOINCREMENT,method TEXT,path TEXT,status INTEGER,ms INTEGER,created_at TEXT);');
+function dbLog(level,event,details={}){db.prepare('INSERT INTO logs(level,event,details,created_at) VALUES(?,?,?,?)').run(level,event,JSON.stringify(details).slice(0,4000),new Date().toISOString());}
+app.use(session({store:new SQLiteStore({db:'sessions.sqlite',dir:DATA_DIR}),name:'rbwm.sid',secret:SESSION_SECRET,resave:false,saveUninitialized:false,rolling:true,cookie:{httpOnly:true,sameSite:'lax',secure:process.env.COOKIE_SECURE==='true'||process.env.NODE_ENV==='production',maxAge:SESSION_TTL*3600000}}));
+const loginLimiter=rateLimit({windowMs:900000,limit:8,standardHeaders:'draft-7',legacyHeaders:false});
+app.get('/api/health',(q,s)=>s.json({ok:true,status:'healthy',uptime_seconds:Math.floor(process.uptime())}));
+app.get('/api/session',(q,s)=>s.json({ok:true,authenticated:!!q.session?.authenticated}));
+app.post('/api/login',loginLimiter,(q,s)=>{const a=Buffer.from(String(q.body?.pin||'')),b=Buffer.from(DASHBOARD_PIN);if(a.length!==b.length||!crypto.timingSafeEqual(a,b))return s.status(401).json({ok:false,error:'Incorrect PIN.'});q.session.regenerate(e=>{if(e)return s.status(500).json({ok:false,error:'Session error.'});q.session.authenticated=true;dbLog('info','login_success');s.json({ok:true});});});
+app.post('/api/auth/logout',(q,s)=>q.session.destroy(()=>{s.clearCookie('rbwm.sid');s.json({ok:true});}));
+app.use((q,s,n)=>{const t=Date.now();s.on('finish',()=>{if(q.path.startsWith('/api/'))db.prepare('INSERT INTO usage(method,path,status,ms,created_at) VALUES(?,?,?,?,?)').run(q.method,q.path,s.statusCode,Date.now()-t,new Date().toISOString());});n();});
 app.use('/api', auth);
 
 function cleanPhone(value) {
@@ -129,7 +155,9 @@ async function startWhatsApp() {
   }
 }
 
-app.get('/', (req, res) => res.json({
+app.get('/',(q,s)=>s.sendFile(path.join(process.cwd(),'public','index.html')));
+app.use(express.static(path.join(process.cwd(),'public')));
+app.get('/_api-info',(req,res)=>res.json({
   name: 'RB WhatsApp API',
   version: '1.0.0',
   status: 'running',
@@ -141,10 +169,12 @@ app.get('/health', (req, res) => res.json({
   uptime_seconds: Math.floor(process.uptime()),
   whatsapp: connectionState
 }));
+app.get('/api/connection',(q,s)=>s.json({ok:true,state:connectionState,connected:connectionState==='connected',qr_available:!!latestQR,last_error:lastError}));
 app.get('/api/status', (req, res) => res.json({
   ok: true, state: connectionState, qr_available: Boolean(latestQR),
   pairing_code_available: Boolean(pairingCode), last_error: lastError
 }));
+app.get('/api/pairing-code',async(q,s)=>{try{const phone=cleanPhone(q.query.phone);if(phone.length<8||phone.length>15)return s.status(400).json({ok:false,error:'Phone with country code required.'});if(!sock)await startWhatsApp();if(!sock)return s.status(503).json({ok:false,error:'Socket not ready.'});s.json({ok:true,pairing_code:await sock.requestPairingCode(phone)});}catch(e){s.status(400).json({ok:false,error:e.message});}});
 app.get('/api/qr', (req, res) => {
   if (!latestQR) return res.status(404).json({ ok: false, error: 'QR not available. Call POST /api/connect and try again.' });
   res.json({ ok: true, qr: latestQR, format: 'data:image/png;base64' });
@@ -276,6 +306,23 @@ app.post('/api/reset', async (req, res) => {
     res.status(500).json({ ok: false, error: error.message });
   }
 });
+
+app.get('/api/contacts',(q,s)=>{const rows=db.prepare('SELECT * FROM contacts ORDER BY COALESCE(name,phone)').all();s.json({ok:true,total:rows.length,contacts:rows});});
+app.post('/api/contacts/import',upload.single('file'),(q,s)=>{try{if(!q.file)return s.status(400).json({ok:false,error:'CSV file required.'});const rows=parse(q.file.buffer.toString('utf8'),{columns:true,skip_empty_lines:true,trim:true});let n=0;const st=db.prepare('INSERT INTO contacts(jid,phone,name,updated_at) VALUES(?,?,?,?) ON CONFLICT(jid) DO UPDATE SET name=excluded.name,updated_at=excluded.updated_at');const tx=db.transaction(rs=>rs.forEach(x=>{const p=cleanPhone(x.phone);if(p.length>=8&&p.length<=15){st.run(p+'@s.whatsapp.net',p,String(x.name||''),new Date().toISOString());n++}}));tx(rows);s.json({ok:true,imported:n,skipped:rows.length-n})}catch(e){s.status(400).json({ok:false,error:e.message})}});
+app.get('/api/chats',(q,s)=>s.json({ok:true,chats:db.prepare('SELECT jid,COUNT(*) message_count,MAX(ts) last_message_at FROM messages GROUP BY jid ORDER BY last_message_at DESC LIMIT 200').all()}));
+app.get('/api/groups',async(q,s)=>{if(!requireConnected(s))return;try{const g=await sock.groupFetchAllParticipating();s.json({ok:true,groups:Object.values(g).map(x=>({id:x.id,subject:x.subject,participants:x.participants?.length||0}))})}catch(e){s.status(502).json({ok:false,error:e.message})}});
+app.get('/api/messages',(q,s)=>{const n=Math.max(1,Math.min(200,Number(q.query.limit||50)));const rows=q.query.jid?db.prepare('SELECT * FROM messages WHERE jid=? ORDER BY ts DESC LIMIT ?').all(q.query.jid,n):db.prepare('SELECT * FROM messages ORDER BY ts DESC LIMIT ?').all(n);s.json({ok:true,messages:rows})});
+app.get('/api/statistics',(q,s)=>{const total=db.prepare('SELECT COUNT(*) n FROM messages').get().n,sent=db.prepare('SELECT COUNT(*) n FROM messages WHERE from_me=1').get().n;s.json({ok:true,messages:{total,sent,received:total-sent},contacts:db.prepare('SELECT COUNT(*) n FROM contacts').get().n,api:{requests:db.prepare('SELECT COUNT(*) n FROM usage').get().n,errors:db.prepare('SELECT COUNT(*) n FROM usage WHERE status>=400').get().n}})});
+app.get('/api/logs',(q,s)=>s.json({ok:true,logs:db.prepare('SELECT * FROM logs ORDER BY id DESC LIMIT 100').all()}));
+app.get('/api/usage',(q,s)=>s.json({ok:true,usage:db.prepare('SELECT * FROM usage ORDER BY id DESC LIMIT 100').all()}));
+app.get('/api/version',(q,s)=>s.json({ok:true,version:'2.0.0',node:process.version}));
+app.get('/api/uptime',(q,s)=>s.json({ok:true,seconds:Math.floor(process.uptime())}));
+app.get('/api/system',(q,s)=>s.json({ok:true,uptime:process.uptime(),memory:process.memoryUsage(),load:os.loadavg(),platform:process.platform,node:process.version}));
+app.post('/api/send-location',async(q,s)=>{try{if(!requireConnected(s))return;const latitude=Number(q.body.latitude),longitude=Number(q.body.longitude);if(!Number.isFinite(latitude)||!Number.isFinite(longitude)||Math.abs(latitude)>90||Math.abs(longitude)>180)return s.status(400).json({ok:false,error:'Valid coordinates required.'});const m=await sock.sendMessage(jidFor(q.body.phone),{location:{degreesLatitude:latitude,degreesLongitude:longitude}});s.json({ok:true,message_id:m.key.id})}catch(e){s.status(400).json({ok:false,error:e.message})}});
+async function sendUploaded(q,s,kind){try{if(!requireConnected(s))return;if(!q.file)return s.status(400).json({ok:false,error:'Media file required.'});const f=q.file,to=jidFor(q.body.phone),caption=String(q.body.caption||''),mt=f.mimetype;let payload=kind==='image'?{image:f.buffer,caption}:kind==='video'?{video:f.buffer,caption}:kind==='audio'?{audio:f.buffer,mimetype:mt}:{document:f.buffer,mimetype:mt,fileName:f.originalname,caption};const m=await sock.sendMessage(to,payload);s.json({ok:true,message_id:m.key.id})}catch(e){s.status(400).json({ok:false,error:e.message})}}
+for(const kind of ['image','video','document','audio'])app.post('/api/send-'+kind,upload.single('media'),(q,s)=>sendUploaded(q,s,kind));
+app.post('/api/webhook/test',async(q,s)=>{try{const u=new URL(String(q.body.url||''));if(!['https:','http:'].includes(u.protocol)||['localhost','127.0.0.1','::1'].includes(u.hostname))return s.status(400).json({ok:false,error:'Public HTTP(S) URL required.'});const r=await fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({event:'rb.webhook.test',at:new Date().toISOString()}),signal:AbortSignal.timeout(8000)});s.json({ok:true,delivered:r.ok,status:r.status})}catch(e){s.status(400).json({ok:false,error:e.message})}});
+
 app.get('/docs', (req, res) => res.type('html').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>RB WhatsApp API</title><style>body{font:16px system-ui;max-width:850px;margin:35px auto;padding:0 18px;color:#172033}code{background:#eef2f7;padding:3px 6px;border-radius:5px}li{margin:10px 0}</style></head><body><h1>RB WhatsApp API</h1><p>Authenticated endpoints use <code>x-api-key: YOUR_API_KEY</code>.</p><ul><li>GET <code>/health</code> — public health</li><li>POST <code>/api/connect</code> — start linking</li><li>GET <code>/api/qr</code> — get QR data URL</li><li>POST <code>/api/pair</code> — JSON: phone</li><li>GET <code>/api/status</code> — connection status</li><li>POST <code>/api/send-message</code> — JSON: phone, message</li><li>POST <code>/api/send-media</code> — multipart: phone, media</li><li>POST <code>/api/send-media-message</code> — multipart: phone, message, media</li><li>POST <code>/api/send-csv</code> — multipart: csv, message, optional media</li><li>POST <code>/api/disconnect</code> — disconnect socket</li><li>POST <code>/api/reset</code> — erase saved session and relink</li></ul><p>CSV headers: <code>phone,name,consent</code>. Only consent=yes/true/1/opted-in rows are processed. Maximum 20 rows per request.</p></body></html>`));
 
 await fs.mkdir(DATA_DIR, { recursive: true });
