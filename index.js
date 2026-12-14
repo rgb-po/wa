@@ -40,7 +40,7 @@ app.use((req,res,next)=>{
   next();
 });
 app.use(helmet({ contentSecurityPolicy: false }));
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || path.join(process.cwd(), 'runtime-data'));
@@ -192,7 +192,7 @@ async function startWhatsApp() {
     sock = makeWASocket({
       auth: state,
       version,
-      browser: Browsers.macOS('Chrome'),
+      browser: Browsers.linux('Chrome'),
       logger: pino({ level: 'silent' }),
       printQRInTerminal: false,
       markOnlineOnConnect: false,
@@ -287,6 +287,19 @@ function uploadedMedia(req) {
   if (req.files && typeof req.files === 'object') {
     for (const key of ['media','file','attachment','upload']) if (req.files[key]?.[0]) return req.files[key][0];
     return Object.values(req.files).flat()[0] || null;
+  }
+  // Also accept JSON/base64 uploads from PHP clients that cannot send multipart reliably.
+  const body = req.body || {};
+  const raw = body.base64 ?? body.data ?? body.file_base64 ?? body.media_base64 ?? body.file ?? body.media;
+  if (typeof raw === 'string' && raw.length) {
+    const match = raw.match(/^data:([^;,]+);base64,(.+)$/s);
+    const mimetype = match?.[1] || body.mimetype || body.mime_type || 'application/octet-stream';
+    const encoded = match?.[2] || raw;
+    if (!/^[A-Za-z0-9+/=\\s]+$/.test(encoded)) return null;
+    const buffer = Buffer.from(encoded.replace(/\\s/g, ''), 'base64');
+    if (!buffer.length || buffer.length > MAX_UPLOAD_MB * 1024 * 1024) return null;
+    const originalname = String(body.filename || body.file_name || body.name || 'upload').slice(0, 180);
+    return { buffer, mimetype, originalname, size: buffer.length };
   }
   return null;
 }
