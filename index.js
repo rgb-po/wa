@@ -68,6 +68,7 @@ await fs.mkdir(DATA_DIR,{recursive:true,mode:0o700});
 const db=new Database(path.join(DATA_DIR,'manager.sqlite'));db.pragma('journal_mode=WAL');
 db.exec('CREATE TABLE IF NOT EXISTS contacts(jid TEXT PRIMARY KEY,phone TEXT,name TEXT,updated_at TEXT);CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY,jid TEXT,from_me INTEGER,text TEXT,type TEXT,ts INTEGER,status TEXT);CREATE TABLE IF NOT EXISTS logs(id INTEGER PRIMARY KEY AUTOINCREMENT,level TEXT,event TEXT,details TEXT,created_at TEXT);CREATE TABLE IF NOT EXISTS usage(id INTEGER PRIMARY KEY AUTOINCREMENT,method TEXT,path TEXT,status INTEGER,ms INTEGER,created_at TEXT);');
 function dbLog(level,event,details={}){db.prepare('INSERT INTO logs(level,event,details,created_at) VALUES(?,?,?,?)').run(level,event,JSON.stringify(details).slice(0,4000),new Date().toISOString());}
+function log(level,event,details={}){dbLog(level,event,details);}
 app.use(session({store:new SQLiteStore({db:'sessions.sqlite',dir:DATA_DIR}),name:'rbwm.sid',secret:SESSION_SECRET,resave:false,saveUninitialized:false,rolling:true,cookie:{httpOnly:true,sameSite:'lax',secure:process.env.COOKIE_SECURE==='true'||process.env.NODE_ENV==='production',maxAge:SESSION_TTL*3600000}}));
 const loginLimiter=rateLimit({windowMs:900000,limit:8,standardHeaders:'draft-7',legacyHeaders:false});
 app.get('/api/health',(q,s)=>s.json({ok:true,status:'healthy',uptime_seconds:Math.floor(process.uptime())}));
