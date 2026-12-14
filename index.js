@@ -60,6 +60,9 @@ const upload = multer({
 });
 
 let sock = null;
+let waAuthState = null;
+let pairingInProgress = false;
+let pairingCodeCreatedAt = 0;
 let connectionState = 'disconnected';
 let latestQR = null;
 let pairingCode = null;
@@ -95,7 +98,11 @@ app.use((q,s,n)=>{const t=Date.now();s.on('finish',()=>{if(q.path.startsWith('/a
 app.use('/api', auth);
 
 function cleanPhone(value) {
-  return String(value || '').replace(/\D/g, '');
+  let digits = String(value || '').replace(/\D/g, '');
+  // Default 10-digit local numbers to India (+91); preserve explicit international codes.
+  if (digits.length === 10) digits = '91' + digits;
+  else if (digits.length === 11 && digits.startsWith('0')) digits = '91' + digits.slice(1);
+  return digits;
 }
 function jidFor(phone) {
   const digits = cleanPhone(phone);
@@ -104,6 +111,54 @@ function jidFor(phone) {
 }
 function wait(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function waitForPairingReady(timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    // Baileys requires the socket's connecting/QR event before requesting a pairing code.
+    if (sock && (connectionState === 'connecting' || latestQR)) return;
+    await wait(200);
+  }
+  const error = new Error('WhatsApp connection is not ready for pairing yet. Start connection, wait a moment, and try once.');
+  error.status = 503;
+  throw error;
+}
+
+async function createPairingCode(rawPhone) {
+  const phone = cleanPhone(rawPhone);
+  if (phone.length < 8 || phone.length > 15) {
+    const error = new Error('Enter a valid phone number. A 10-digit Indian number automatically gets country code 91.');
+    error.status = 400;
+    throw error;
+  }
+  if (waAuthState?.creds?.registered) {
+    const error = new Error('This WhatsApp session is already registered. Use the existing connection.');
+    error.status = 409;
+    throw error;
+  }
+  // Reuse a recently generated code; repeated taps must not overwrite an active pairing attempt.
+  if (pairingCode && Date.now() - pairingCodeCreatedAt < 90000) return pairingCode;
+  if (pairingInProgress) {
+    const error = new Error('Pairing code request is already running. Wait for it to finish.');
+    error.status = 409;
+    throw error;
+  }
+  pairingInProgress = true;
+  try {
+    if (!sock) await startWhatsApp();
+    await waitForPairingReady();
+    if (!sock) {
+      const error = new Error('WhatsApp socket is not ready. Try again.');
+      error.status = 503;
+      throw error;
+    }
+    pairingCode = await sock.requestPairingCode(phone);
+    pairingCodeCreatedAt = Date.now();
+    return pairingCode;
+  } finally {
+    pairingInProgress = false;
+  }
 }
 function requireConnected(res) {
   if (!sock || connectionState !== 'connected') {
@@ -127,6 +182,7 @@ async function startWhatsApp() {
   try {
     await fs.mkdir(AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+    waAuthState = state;
     let version;
     try {
       ({ version } = await fetchLatestBaileysVersion());
@@ -157,6 +213,7 @@ async function startWhatsApp() {
         connectionState = 'connected';
         latestQR = null;
         pairingCode = null;
+        pairingCodeCreatedAt = 0;
         lastError = null;
         console.log('WhatsApp connected');
       } else if (connection === 'connecting') {
@@ -198,7 +255,7 @@ app.get('/api/status', (req, res) => res.json({
   ok: true, state: connectionState, qr_available: Boolean(latestQR),
   pairing_code_available: Boolean(pairingCode), last_error: lastError
 }));
-app.get('/api/pairing-code',async(q,s)=>{try{const phone=cleanPhone(q.query.phone);if(phone.length<8||phone.length>15)return s.status(400).json({ok:false,error:'Phone with country code required.'});if(!sock)await startWhatsApp();if(!sock)return s.status(503).json({ok:false,error:'Socket not ready.'});s.json({ok:true,pairing_code:await sock.requestPairingCode(phone)});}catch(e){s.status(400).json({ok:false,error:e.message});}});
+app.get('/api/pairing-code',async(q,s)=>{try{s.json({ok:true,pairing_code:await createPairingCode(q.query.phone)});}catch(e){s.status(e.status||400).json({ok:false,error:e.message});}});
 app.get('/api/qr', (req, res) => {
   if (!latestQR) return res.status(404).json({ ok: false, error: 'QR not available. Call POST /api/connect and try again.' });
   res.json({ ok: true, qr: latestQR, format: 'data:image/png;base64' });
@@ -212,19 +269,10 @@ app.post('/api/connect', async (req, res) => {
 });
 app.post('/api/pair', async (req, res) => {
   try {
-    const phone = cleanPhone(req.body?.phone);
-    if (phone.length < 8 || phone.length > 15) {
-      return res.status(400).json({ ok: false, error: 'Provide phone with country code, digits only (example: 91XXXXXXXXXX).' });
-    }
-    if (!sock) await startWhatsApp();
-    if (!sock) return res.status(503).json({ ok: false, error: 'WhatsApp socket is not ready. Retry shortly.' });
-    if (sock.authState?.creds?.registered) {
-      return res.status(409).json({ ok: false, error: 'This session is already registered. Use /api/status.' });
-    }
-    pairingCode = await sock.requestPairingCode(phone);
-    res.json({ ok: true, pairing_code: pairingCode, instructions: 'On your phone: WhatsApp → Linked devices → Link a device → Link with phone number instead.' });
+    const code = await createPairingCode(req.body?.phone);
+    res.json({ ok: true, pairing_code: code, instructions: 'On your phone: WhatsApp → Linked devices → Link a device → Link with phone number instead. Enter the code shown here; WhatsApp does not send it as an SMS.' });
   } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
+    res.status(error.status || 400).json({ ok: false, error: error.message });
   }
 });
 app.post('/api/send-message', async (req, res) => {
@@ -243,7 +291,7 @@ app.post('/api/send-media', upload.single('media'), async (req, res) => {
   try {
     if (!requireConnected(res)) return;
     if (!req.file) return res.status(400).json({ ok: false, error: 'Attach one file using multipart field "media".' });
-    const result = await sock.sendMessage(jidFor(req.body.phone), mediaPayload(req.file));
+    const result = await sock.sendMessage(jidFor(req.body.phone), mediaPayload(req.file, String(req.body.caption || '').slice(0, 1000)));
     res.json({ ok: true, message_id: result?.key?.id || null });
   } catch (error) {
     res.status(400).json({ ok: false, error: error.message });
