@@ -1,122 +1,46 @@
-# RB WhatsApp API — Railway
+# RB WHATSAPP MANAGER
+**POWERED BY RB DEVELOPMENTS**
 
-Single-service Node.js API for a WhatsApp account you own or are authorized to connect.
+A self-hosted WhatsApp connection and API management dashboard built with Node.js, Express, Baileys and SQLite.
 
-## Root files
+## Included
+- PIN login with HTTP-only SQLite-backed sessions and login rate limiting.
+- QR / phone pairing, reconnect and linked-device auth persistence.
+- Text, image, video, document, audio and location messaging.
+- Contact CSV import, group listing, chat and message history.
+- API explorer, API documentation, statistics, logs and system health.
+- Docker / Railway deployment with persistent storage.
 
-- `index.js` — API server
-- `package.json` — dependencies and start command
-- `railway.json` — Railway build/deploy configuration
-- `.gitignore` — excludes secrets and session files
-
-The app creates its authentication data directory at runtime. It is not committed to GitHub.
-
-## Deploy on Railway
-
-1. Create a GitHub repository and upload these root files.
-2. In Railway, create a project and deploy from that GitHub repository.
-3. Add a Railway Volume and mount it at `/data`.
-4. Add variables:
-   - `API_KEY` = a long random secret
-   - `DATA_DIR` = `/data`
-   - `NODE_ENV` = `production`
-5. Generate a public domain and wait for deployment.
-6. Open `https://YOUR-DOMAIN/health`.
-7. Use your API key in the `x-api-key` header for `/api/*` endpoints.
-
-Railway assigns `PORT`; the server binds to `0.0.0.0`. A volume is important because WhatsApp linked-device credentials must survive redeployments.
-
-## Connect
-
-Start a QR session:
-
+## Ubuntu setup
+Requires Node.js 20.11+ and npm.
 ```bash
-curl -X POST https://YOUR-DOMAIN/api/connect -H "x-api-key: YOUR_API_KEY"
-```
-
-Get the QR:
-
-```bash
-curl https://YOUR-DOMAIN/api/qr -H "x-api-key: YOUR_API_KEY"
-```
-
-The `qr` field is a data URL. Open it in a browser or display it in your client. On the phone: WhatsApp → Linked devices → Link a device.
-
-Pairing code:
-
-```bash
-curl -X POST https://YOUR-DOMAIN/api/pair \
-  -H "x-api-key: YOUR_API_KEY" \
-  -H "content-type: application/json" \
-  -d '{"phone":"91XXXXXXXXXX"}'
-```
-
-Use country code and digits only. Enter the returned code in WhatsApp → Linked devices → Link with phone number instead.
-
-## Send a text message
-
-```bash
-curl -X POST https://YOUR-DOMAIN/api/send-message \
-  -H "x-api-key: YOUR_API_KEY" \
-  -H "content-type: application/json" \
-  -d '{"phone":"91XXXXXXXXXX","message":"Hello from RB WhatsApp API"}'
-```
-
-## Send media
-
-```bash
-curl -X POST https://YOUR-DOMAIN/api/send-media-message \
-  -H "x-api-key: YOUR_API_KEY" \
-  -F "phone=91XXXXXXXXXX" \
-  -F "message=Here is the document" \
-  -F "media=@./sample.jpg"
-```
-
-## CSV + message + optional media
-
-CSV must have these headers:
-
-```csv
-phone,name,consent
-91XXXXXXXXXX,Customer One,yes
-91YYYYYYYYYY,Customer Two,no
-```
-
-Only rows with explicit `consent=yes` (or `true`, `1`, `opted-in`) are processed. Maximum 20 rows per request; the server spaces sends by six seconds.
-
-```bash
-curl -X POST https://YOUR-DOMAIN/api/send-csv \
-  -H "x-api-key: YOUR_API_KEY" \
-  -F "message=Hello {{name}}, here is the update." \
-  -F "csv=@./contacts.csv" \
-  -F "media=@./notice.jpg"
-```
-
-The media field is optional. Without it, a text message is sent.
-
-## Other endpoints
-
-- `GET /health` — public health check
-- `GET /api/status` — connection status
-- `POST /api/disconnect` — disconnect current socket (keeps saved login)
-- `POST /api/reset` — erase saved login and start a fresh link session
-
-## Security and responsible use
-
-- Never publish `API_KEY` or session credentials.
-- Never commit runtime authentication data to GitHub.
-- Use only contacts who explicitly agreed to receive the messages.
-- Respect opt-outs immediately; do not message people who have opted out.
-- Keep requests small and relevant. This project intentionally caps CSV requests at 20 rows.
-- Unofficial WhatsApp Web libraries can break when WhatsApp changes its protocol and may lead to account restrictions. For a production business integration, evaluate the official WhatsApp Business Platform / Cloud API.
-
-## Local Ubuntu setup
-
-Requires Node.js 20+.
-
-```bash
+sudo apt update
+sudo apt install -y curl git build-essential python3
+git clone https://github.com/rgb-po/wa.git
+cd wa
+cp .env.example .env
 npm install
-API_KEY="change-this-secret" npm start
+npm run check
+npm start
 ```
+Open http://localhost:3000 in Chrome, Chromium or Firefox. Initial PIN: **784180**. Change it before exposing the app publicly.
 
-The app listens on `http://localhost:3000` by default.
+## Configuration without Railway variables
+The app reads project `.env`. On Railway, add a persistent Volume mounted at **/data**. On first startup it creates `/data/.env` with the requested PIN and a generated persistent session secret. You can edit this file once using the Railway service shell; environment variables override file settings. No manual Railway variable entry is required.
+
+Settings: DASHBOARD_PIN, SESSION_SECRET, SESSION_TTL_HOURS, API_KEY, DATA_DIR, COOKIE_SECURE, MAX_UPLOAD_MB, WHATSAPP_AUTO_CONNECT, LOG_LEVEL. See .env.example. Never commit real secrets.
+
+## Railway
+1. Connect repository `rgb-po/wa`.
+2. Add one Railway Volume mounted at `/data` (required one-time storage setup).
+3. Deploy with included Dockerfile and railway.json.
+4. Generate a public domain and check `/api/health`.
+5. Visit root and log in. The volume holds config, SQLite, session store and `whatsapp-auth`.
+
+The server binds to 0.0.0.0 and uses Railway's PORT. Keep /data private; never expose WhatsApp credentials.
+
+## Security and messaging policy
+The shared PIN 784180 is not strong private authentication. Anyone who knows it can control the same WhatsApp account. Change it, set a strong API_KEY for external clients, use HTTPS and limit access. Use only authorized, consent-based messaging and honor opt-outs. Baileys is an unofficial WhatsApp Web library; protocol changes can interrupt service or cause account restrictions. For critical business messaging, consider Meta's official WhatsApp Business Platform.
+
+## Operations
+`npm run check` checks JavaScript syntax. `docker build -t rb-whatsapp-manager .` builds the image.
